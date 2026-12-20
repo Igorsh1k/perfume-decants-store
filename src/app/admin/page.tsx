@@ -40,6 +40,7 @@ export default function AdminPage() {
   const [formBaseNotes, setFormBaseNotes] = useState('Ялинова смола, Кедр');
   const [formBadges, setFormBadges] = useState<('hit' | 'new' | 'sale')[]>(['hit']);
   const [imageUploading, setImageUploading] = useState(false);
+  const [isSavingProduct, setIsSavingProduct] = useState(false);
 
   // Volume options state
   const [formVolumes, setFormVolumes] = useState<VolumeOption[]>([
@@ -207,21 +208,26 @@ export default function AdminPage() {
 
   const handleDeleteProduct = async (id: string) => {
     if (confirm('Ви дійсно бажаєте видалити цей товар з каталогу?')) {
-      const updated = await deleteProduct(id);
-      setProducts(updated);
+      try {
+        const updated = await deleteProduct(id);
+        setProducts(updated);
+      } catch (err) {
+        alert(err instanceof Error ? err.message : 'Помилка видалення товару');
+      }
     }
   };
 
   const handleSaveProduct = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSavingProduct || imageUploading) return;
     if (!formName.trim() || !formBrand.trim()) return;
 
     const minPrice = formVolumes.length > 0 ? formVolumes[0].price : 200;
 
     const productData: Product = {
       id: editingProduct ? editingProduct.id : 'prod-' + Date.now(),
-      name: formName,
-      brand: formBrand,
+      name: formName.trim(),
+      brand: formBrand.trim(),
       category: formCategory,
       gender: formGender,
       pricePerMl: Math.round(minPrice / 2),
@@ -230,7 +236,8 @@ export default function AdminPage() {
       rating: editingProduct ? editingProduct.rating : 5.0,
       reviewCount: editingProduct ? editingProduct.reviewCount : 1,
       image: formImage,
-      gallery: [formImage],
+      // Keep only extra gallery photos (main image is never duplicated in DB)
+      gallery: editingProduct ? (editingProduct.gallery || []).filter((g) => g && g !== editingProduct.image && g !== formImage) : [],
       description: formDescription,
       badges: formBadges,
       notes: {
@@ -241,19 +248,72 @@ export default function AdminPage() {
       volumes: formVolumes,
     };
 
-    let updatedList: Product[];
-    if (editingProduct) {
-      updatedList = await updateProduct(productData);
-    } else {
-      updatedList = await addProduct(productData);
-    }
+    setIsSavingProduct(true);
+    try {
+      const updatedList = editingProduct
+        ? await updateProduct(productData)
+        : await addProduct(productData);
 
-    setProducts(updatedList);
-    setIsProductModalOpen(false);
+      setProducts(updatedList);
+      setIsProductModalOpen(false);
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Не вдалося зберегти товар. Спробуйте ще раз.');
+    } finally {
+      setIsSavingProduct(false);
+    }
   };
 
-  const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const compressImageFile = (file: File, maxDim = 900): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const objectUrl = URL.createObjectURL(file);
+      const img = new window.Image();
+      img.onload = () => {
+        try {
+          let { width, height } = img;
+          if (Math.max(width, height) > maxDim) {
+            const scale = maxDim / Math.max(width, height);
+            width = Math.round(width * scale);
+            height = Math.round(height * scale);
+          }
+
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            reject(new Error('Canvas context unavailable'));
+            return;
+          }
+          ctx.drawImage(img, 0, 0, width, height);
+
+          // Try WebP first (supports alpha and compresses much better than JPEG/PNG)
+          let result = canvas.toDataURL('image/webp', 0.8);
+          if (!result.startsWith('data:image/webp')) {
+            result = canvas.toDataURL('image/jpeg', 0.8);
+          }
+          // Step down quality if still large (> 180 KB base64)
+          for (const q of [0.7, 0.6]) {
+            if (result.length <= 180 * 1024) break;
+            const mime = result.startsWith('data:image/webp') ? 'image/webp' : 'image/jpeg';
+            result = canvas.toDataURL(mime, q);
+          }
+          resolve(result);
+        } catch (err) {
+          reject(err);
+        } finally {
+          URL.revokeObjectURL(objectUrl);
+        }
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(objectUrl);
+        reject(new Error('Не вдалося відкрити зображення'));
+      };
+      img.src = objectUrl;
+    });
+
+  const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
 
     // Validate file type
@@ -262,24 +322,21 @@ export default function AdminPage() {
       return;
     }
 
-    // Validate size — max 2MB
-    if (file.size > 2 * 1024 * 1024) {
-      alert('Розмір фото не повинен перевищувати 2 МБ. Стисніть зображення і спробуйте знову.');
+    // Validate size — max 10MB before automatic compression
+    if (file.size > 10 * 1024 * 1024) {
+      alert('Розмір файлу не повинен перевищувати 10 МБ.');
       return;
     }
 
     setImageUploading(true);
-    const reader = new FileReader();
-    reader.onload = (ev) => {
-      const base64 = ev.target?.result as string;
-      setFormImage(base64);
+    try {
+      const compressed = await compressImageFile(file);
+      setFormImage(compressed);
+    } catch {
+      alert('Помилка обробки зображення. Спробуйте інший файл.');
+    } finally {
       setImageUploading(false);
-    };
-    reader.onerror = () => {
-      alert('Помилка читання файлу. Спробуйте ще раз.');
-      setImageUploading(false);
-    };
-    reader.readAsDataURL(file);
+    }
   };
 
   // Filtered products list
@@ -816,7 +873,7 @@ export default function AdminPage() {
                       onChange={(e) => setFormImage(e.target.value)}
                       className="w-full bg-[#1A1A1E] border border-[#3F3F46] rounded-xl px-3 py-2 text-white outline-none focus:border-[#D4AF37] font-mono text-[11px] placeholder:text-zinc-600"
                     />
-                    <p className="text-[10px] text-zinc-500">Макс. розмір файлу: 2 МБ • JPG, PNG, WEBP</p>
+                    <p className="text-[10px] text-zinc-500">До 10 МБ • автоматично стискається у WebP • JPG, PNG, WEBP</p>
                   </div>
                 </div>
               </div>
@@ -901,9 +958,14 @@ export default function AdminPage() {
 
               <button
                 type="submit"
-                className="w-full py-3.5 bg-gradient-to-r from-[#C5A880] via-[#D4AF37] to-[#C5A880] text-[#0B0B0C] font-bold text-xs uppercase tracking-widest rounded-xl hover:brightness-110 shadow-lg mt-4"
+                disabled={isSavingProduct || imageUploading}
+                className="w-full py-3.5 bg-gradient-to-r from-[#C5A880] via-[#D4AF37] to-[#C5A880] text-[#0B0B0C] font-bold text-xs uppercase tracking-widest rounded-xl hover:brightness-110 shadow-lg mt-4 disabled:opacity-50 disabled:cursor-not-allowed"
               >
-                Зберегти товар у базі
+                {isSavingProduct
+                  ? 'Збереження...'
+                  : imageUploading
+                  ? 'Оптимізація фото...'
+                  : 'Зберегти товар у базі'}
               </button>
             </form>
           </div>
